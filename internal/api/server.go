@@ -164,6 +164,9 @@ func (s *Server) setupRouter() chi.Router {
 		// Messages
 		r.Get("/messages", s.handleListMessages)
 		r.Get("/messages/{id}", s.handleGetMessage)
+		// Stream attachment binary for a specific attachment on a message.
+		// See handleGetAttachment for security rationale.
+		r.Get("/messages/{id}/attachments/{attachment_id}/content", s.handleGetAttachment)
 
 		// Search
 		r.Get("/search", s.handleSearch)
