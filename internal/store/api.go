@@ -30,10 +30,18 @@ type APIMessage struct {
 }
 
 // APIAttachment represents attachment metadata for API responses.
+//
+// ContentHash and StoragePath are the canonical way to locate the attachment
+// binary: the on-disk path is AttachmentsDir/<first-two-hex-chars>/<content_hash>.
+// Callers that expose attachments over HTTP SHOULD validate ContentHash before
+// using it in any filesystem operation (see internal/export.ValidateContentHash).
 type APIAttachment struct {
-	Filename string
-	MimeType string
-	Size     int64
+	ID          int64
+	Filename    string
+	MimeType    string
+	Size        int64
+	ContentHash string
+	StoragePath string
 }
 
 // ListMessages returns a paginated list of messages with batch-loaded recipients and labels.
@@ -158,13 +166,17 @@ func (s *Store) GetMessage(id int64) (*APIMessage, error) {
 		m.Body = bodyHTML.String
 	}
 
-	// Get attachments
-	attRows, err := s.db.Query("SELECT filename, mime_type, size FROM attachments WHERE message_id = ?", id)
+	// Get attachments. content_hash + storage_path are required by API consumers
+	// that want to download the attachment binary via the HTTP endpoint; SELECTing
+	// them here keeps GetMessage as the single hydration path for message detail.
+	// COALESCE on the nullable columns keeps older rows (pre content-addressing) usable.
+	attRows, err := s.db.Query(`SELECT id, filename, mime_type, size, COALESCE(content_hash, ''), storage_path
+		FROM attachments WHERE message_id = ?`, id)
 	if err == nil {
 		defer func() { _ = attRows.Close() }()
 		for attRows.Next() {
 			var att APIAttachment
-			if err := attRows.Scan(&att.Filename, &att.MimeType, &att.Size); err == nil {
+			if err := attRows.Scan(&att.ID, &att.Filename, &att.MimeType, &att.Size, &att.ContentHash, &att.StoragePath); err == nil {
 				m.Attachments = append(m.Attachments, att)
 			}
 		}

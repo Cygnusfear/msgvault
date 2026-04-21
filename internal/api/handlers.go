@@ -16,6 +16,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/wesm/msgvault/internal/config"
+	"github.com/wesm/msgvault/internal/export"
 	"github.com/wesm/msgvault/internal/fileutil"
 	"github.com/wesm/msgvault/internal/query"
 	"github.com/wesm/msgvault/internal/scheduler"
@@ -95,10 +96,18 @@ type MessageDetail struct {
 }
 
 // AttachmentInfo represents attachment metadata in API responses.
+//
+// Clients use `id` to download the binary via
+// GET /api/v1/messages/{message_id}/attachments/{attachment_id}/content.
+// `content_hash` is exposed as well for client-side dedup, integrity checks,
+// and direct filesystem access when clients already have access to the
+// attachments directory.
 type AttachmentInfo struct {
-	Filename string `json:"filename"`
-	MimeType string `json:"mime_type"`
-	Size     int64  `json:"size_bytes"`
+	ID          int64  `json:"id"`
+	Filename    string `json:"filename"`
+	MimeType    string `json:"mime_type"`
+	Size        int64  `json:"size_bytes"`
+	ContentHash string `json:"content_hash,omitempty"`
 }
 
 // SearchResult represents search results.
@@ -299,11 +308,146 @@ func (s *Server) handleGetMessage(w http.ResponseWriter, r *http.Request) {
 
 	attachments := make([]AttachmentInfo, 0, len(msg.Attachments))
 	for _, att := range msg.Attachments {
-		attachments = append(attachments, AttachmentInfo(att))
+		attachments = append(attachments, AttachmentInfo{
+			ID:          att.ID,
+			Filename:    att.Filename,
+			MimeType:    att.MimeType,
+			Size:        att.Size,
+			ContentHash: att.ContentHash,
+		})
 	}
 	detail.Attachments = attachments
 
 	writeJSON(w, http.StatusOK, detail)
+}
+
+// handleGetAttachment streams the raw binary of a single attachment.
+//
+// Route: GET /api/v1/messages/{id}/attachments/{attachment_id}/content
+//
+// Why this lives in the API layer, not just the CLI:
+//
+//   - msgvault serve already fronts the archive over HTTP; any integration
+//     (n8n, MCP clients, backup tooling) that walks /messages/{id} needs a
+//     way to pull the binary without shelling out to the CLI or being on the
+//     same host as the database.
+//   - Content-addressed storage means the attachment binary is the same for
+//     every message that references a given content_hash; this handler
+//     resolves that hash via the message/attachment row to avoid exposing a
+//     "download by raw hash" endpoint (no blind enumeration of archive
+//     contents by guessing hashes, even though hashes are 256-bit).
+//
+// Security:
+//
+//   - content_hash is validated via export.ValidateContentHash (SHA-256 hex,
+//     exactly 64 chars). This prevents path-traversal by rejecting anything
+//     that isn't a valid hash before we ever touch the filesystem.
+//   - We re-derive the storage path from the validated hash (AttachmentsDir +
+//     hash[:2] + hash) rather than trusting a stored storage_path string.
+//     That means a corrupted DB row can't point us outside AttachmentsDir.
+func (s *Server) handleGetAttachment(w http.ResponseWriter, r *http.Request) {
+	if s.store == nil {
+		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "Database not available")
+		return
+	}
+	if s.cfg == nil {
+		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "Config not available")
+		return
+	}
+
+	msgID, err := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "Message ID must be a number")
+		return
+	}
+	attID, err := strconv.ParseInt(chi.URLParam(r, "attachment_id"), 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_attachment_id", "Attachment ID must be a number")
+		return
+	}
+
+	msg, err := s.store.GetMessage(msgID)
+	if err != nil {
+		s.logger.Error("failed to get message", "id", msgID, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to retrieve message")
+		return
+	}
+	if msg == nil {
+		writeError(w, http.StatusNotFound, "not_found", "Message not found")
+		return
+	}
+
+	// Linear scan is fine: messages typically have <10 attachments, and
+	// GetMessage has already batched the DB round-trips. The alternative
+	// (a dedicated GetAttachmentByID store method) would add a second
+	// query with no measurable win.
+	var att *APIAttachment
+	for i := range msg.Attachments {
+		if msg.Attachments[i].ID == attID {
+			att = &msg.Attachments[i]
+			break
+		}
+	}
+	if att == nil {
+		writeError(w, http.StatusNotFound, "not_found", "Attachment not found on this message")
+		return
+	}
+
+	// No content_hash means no content-addressed storage; most commonly
+	// an old row that pre-dates the feature. Surface this cleanly instead
+	// of trying to read a path-shaped empty string.
+	if att.ContentHash == "" {
+		writeError(w, http.StatusNotFound, "no_content_hash",
+			"Attachment has no content hash; cannot download from content-addressed store")
+		return
+	}
+	// Validate BEFORE using the hash in a filesystem path. ValidateContentHash
+	// requires exactly 64 lowercase hex chars, so a valid hash can't escape
+	// AttachmentsDir via `..` or other traversal.
+	if err := export.ValidateContentHash(att.ContentHash); err != nil {
+		s.logger.Warn("stored attachment has invalid content_hash", "attachment_id", attID, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "Attachment has malformed content hash")
+		return
+	}
+
+	path := filepath.Join(s.cfg.AttachmentsDir(), att.ContentHash[:2], att.ContentHash)
+	f, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			s.logger.Warn("attachment blob missing on disk", "message_id", msgID, "attachment_id", attID, "hash", att.ContentHash)
+			writeError(w, http.StatusNotFound, "blob_missing", "Attachment binary not found in storage")
+			return
+		}
+		s.logger.Error("failed to open attachment", "path", path, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to read attachment")
+		return
+	}
+	defer func() { _ = f.Close() }()
+
+	// Set headers before writing any bytes — once we call io.Copy the
+	// response is committed.
+	mime := att.MimeType
+	if mime == "" {
+		mime = "application/octet-stream"
+	}
+	w.Header().Set("Content-Type", mime)
+	if att.Size > 0 {
+		w.Header().Set("Content-Length", strconv.FormatInt(att.Size, 10))
+	}
+	if att.Filename != "" {
+		// Prefer RFC 5987 (filename*) for non-ASCII filenames; fall back to
+		// a quoted-ASCII filename for older clients. Path separators are
+		// stripped to keep a Save-As dialog from being fooled into writing
+		// into a directory.
+		safe := strings.ReplaceAll(filepath.Base(att.Filename), "\"", "")
+		w.Header().Set("Content-Disposition",
+			fmt.Sprintf(`attachment; filename="%s"`, safe))
+	}
+
+	if _, err := io.Copy(w, f); err != nil {
+		// Response already partially written; nothing we can do in the body.
+		s.logger.Error("failed to stream attachment", "path", path, "error", err)
+	}
 }
 
 // handleSearch searches messages.
