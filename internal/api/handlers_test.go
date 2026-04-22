@@ -206,6 +206,75 @@ func TestHandleGetMessage(t *testing.T) {
 	}
 }
 
+func TestHandleGetMessage_BodyHTMLAndTextSurfaced(t *testing.T) {
+	srv, store := newTestServerWithMockStore(t)
+	// Arrange: populate both plain-text and HTML parts on the mocked message.
+	store.messages[0].Body = "plain text body"
+	store.messages[0].BodyText = "plain text body"
+	store.messages[0].BodyHTML = "<p>hello world</p>"
+
+	req := httptest.NewRequest("GET", "/api/v1/messages/1", nil)
+	w := httptest.NewRecorder()
+	srv.Router().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", w.Code, http.StatusOK)
+	}
+
+	// Capture the raw body BEFORE decoding so assertions on the raw JSON
+	// string do not see a drained reader. json.NewDecoder reads from
+	// w.Body, which advances its internal offset.
+	raw := w.Body.String()
+	var resp MessageDetail
+	if err := json.NewDecoder(strings.NewReader(raw)).Decode(&resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+
+	// body retains its historical "prefer text" meaning so existing consumers
+	// do not observe a behavior change when an HTML part is also present.
+	if resp.Body != "plain text body" {
+		t.Errorf("body = %q, want plain text fallback", resp.Body)
+	}
+	if resp.BodyText != "plain text body" {
+		t.Errorf("body_text = %q, want the plain-text part", resp.BodyText)
+	}
+	if resp.BodyHTML != "<p>hello world</p>" {
+		t.Errorf("body_html = %q, want the HTML part", resp.BodyHTML)
+	}
+
+	// Sanity check: the raw JSON surface must carry the body_text and body_html
+	// keys so clients that read without decoding into MessageDetail still see them.
+	// Note: Go's encoding/json escapes angle brackets to \u003c / \u003e by default,
+	// so we assert on the escaped form rather than the literal HTML tags.
+	if !strings.Contains(raw, "body_html") || !strings.Contains(raw, "\\u003cp\\u003ehello world\\u003c/p\\u003e") {
+		t.Errorf("raw JSON missing body_html payload: %s", raw)
+	}
+	if !strings.Contains(raw, "body_text") || !strings.Contains(raw, "plain text body") {
+		t.Errorf("raw JSON missing body_text payload: %s", raw)
+	}
+}
+
+func TestHandleGetMessage_BodyOnlyWhenOmitEmptyNoHTML(t *testing.T) {
+	srv, store := newTestServerWithMockStore(t)
+	// Reset to a plain-text only body to prove the omitempty behavior.
+	store.messages[0].Body = "plain only"
+	store.messages[0].BodyText = "plain only"
+	store.messages[0].BodyHTML = ""
+
+	req := httptest.NewRequest("GET", "/api/v1/messages/1", nil)
+	w := httptest.NewRecorder()
+	srv.Router().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", w.Code)
+	}
+	raw := w.Body.String()
+	if strings.Contains(raw, "body_html") {
+		t.Errorf("body_html should be omitted when empty: %s", raw)
+	}
+	if !strings.Contains(raw, "\"body_text\":\"plain only\"") {
+		t.Errorf("body_text should surface when present: %s", raw)
+	}
+}
+
 func TestHandleGetMessageNotFound(t *testing.T) {
 	srv, _ := newTestServerWithMockStore(t)
 

@@ -25,6 +25,14 @@ type APIMessage struct {
 	SizeEstimate   int64
 	DeletedAt      *time.Time
 	Body           string
+	// BodyText is the plain-text body part of the message, if any. Always present when a
+	// text/plain part existed in the source; may also be empty for HTML-only emails.
+	BodyText       string
+	// BodyHTML is the text/html body part of the message, if any. Exposed separately from
+	// Body so clients that render PDFs, preview tiles, or MIME-faithful renderings can pick
+	// the HTML part explicitly without trying to content-sniff Body (which historically
+	// preferred text over HTML for backwards compatibility).
+	BodyHTML       string
 	Headers        map[string]string
 	Attachments    []APIAttachment
 }
@@ -151,6 +159,16 @@ func (s *Store) GetMessage(id int64) (*APIMessage, error) {
 	err = s.db.QueryRow("SELECT body_text, body_html FROM message_bodies WHERE message_id = ?", id).Scan(&bodyText, &bodyHTML)
 	if err != nil && err != sql.ErrNoRows {
 		return nil, fmt.Errorf("get message body: %w", err)
+	}
+	// Record both parts explicitly. Body stays on its historical "prefer text" policy so
+	// existing API consumers that ignore BodyHTML/BodyText keep their current behavior;
+	// new consumers (and our own invoice pipeline, which renders HTML into PDFs via
+	// Gotenberg) can read BodyHTML directly.
+	if bodyText.Valid {
+		m.BodyText = bodyText.String
+	}
+	if bodyHTML.Valid {
+		m.BodyHTML = bodyHTML.String
 	}
 	if bodyText.Valid {
 		m.Body = bodyText.String

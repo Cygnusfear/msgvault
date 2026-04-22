@@ -88,9 +88,16 @@ type MessageSummary struct {
 }
 
 // MessageDetail represents a full message response.
+//
+// body_text and body_html were added alongside the original body field so that
+// HTML-rendering consumers (PDF generators, UI renderers) can pick the HTML
+// variant explicitly. body itself keeps its historical "prefer text" semantics
+// so existing API clients do not see a behavior change.
 type MessageDetail struct {
 	MessageSummary
 	Body        string           `json:"body"`
+	BodyText    string           `json:"body_text,omitempty"`
+	BodyHTML    string           `json:"body_html,omitempty"`
 	Attachments []AttachmentInfo `json:"attachments"`
 }
 
@@ -295,6 +302,8 @@ func (s *Server) handleGetMessage(w http.ResponseWriter, r *http.Request) {
 	detail := MessageDetail{
 		MessageSummary: toMessageSummary(*msg),
 		Body:           msg.Body,
+		BodyText:       msg.BodyText,
+		BodyHTML:       msg.BodyHTML,
 	}
 
 	attachments := make([]AttachmentInfo, 0, len(msg.Attachments))
